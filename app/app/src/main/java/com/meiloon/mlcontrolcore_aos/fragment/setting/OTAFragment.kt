@@ -189,7 +189,7 @@ class OTAFragment : BaseFragment<FragmentOtaBinding>() {
         }
 
         viewModel.fileBankMode.collectWithLifecycle { mode ->
-            binding.tvFileInfo.text = "檔案: ${mode.text}"
+            binding.tvFileInfo.text = "檔案: "
             val color = if (mode == UpdateMode.DOUBLE) R.color.system_red else R.color.tv_text_gray
             binding.tvFileInfo.setTextColor(requireContext().getColor(color))
             reloadUpdateBtn(viewModel.checkCanUpdate())

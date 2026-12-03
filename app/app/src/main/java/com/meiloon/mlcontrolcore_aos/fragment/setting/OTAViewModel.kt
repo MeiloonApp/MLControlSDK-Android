@@ -26,6 +26,8 @@ import com.meiloon.controlcore.main.widget.ble.BleControlManager
 import com.meiloon.controlcore.ota.OTAManager
 import com.meiloon.controlcore.ota.ScanUiState
 import com.meiloon.controlcore.ota.data.OTAProgress
+import com.meiloon.controlcore.ota.util.DeviceConnectionManager
+import com.meiloon.controlcore.ota.util.RetryConfig
 import io.reactivex.rxjava3.core.Single
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +47,7 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
     val fileBankMode = MutableStateFlow(UpdateMode.UNKNOW)
     val toastEvent = MutableSharedFlow<String>()
     val isLoading = MutableStateFlow(false)
+    private val connectionManager = DeviceConnectionManager(RetryConfig(2))
 
     // Standalone Scan properties
     val onScanDevicesChange = MutableLiveData<List<ScanResult>>(emptyList())
@@ -62,7 +65,7 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
         }
 
         override fun onBtDeviceConnection(device: BluetoothDevice?, status: Int) {
-            updateConnectionStatus(status, device?.address, "onBtDeviceConnection")
+//            updateConnectionStatus(status, device?.address, "onBtDeviceConnection")
         }
 
         override fun onReceiveCommand(bluetoothDevice: BluetoothDevice?, commandBase: CommandBase<out BaseParameter, out CommonResponse>?) {}
@@ -71,6 +74,7 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
 
         override fun onMandatoryUpgrade(bluetoothDevice: BluetoothDevice) {
 //            addLog("提示：設備強制升級")
+
         }
 
         override fun onError(error: BaseError?) {
@@ -81,21 +85,22 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
     fun toggleConnection(device: BluetoothDevice, deviceName: String) {
         val connectedAddress = connectedDevice()?.address
 
+        if (isScanningNow()) {
+            stopScanAction()
+        }
+
         if (device.address == connectedAddress) {
             addLog("中斷與 $deviceName 的連線")
-            stopScanAction()
             disconnectDevice()
         } else {
-            stopScanAction()
             viewModelScope.launch {
                 if (connectedAddress != null) {
                     addLog("更換連線，先中斷目前連線: $connectedAddress")
                     disconnectDevice()
                 }
 
-                delay(500)
                 addLog("開始連線到 $deviceName")
-                connectDeviceBLE(device.address)
+                connectDeviceOTA(device.address)
             }
         }
     }
@@ -143,10 +148,14 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
         }
 
         connectionStatus.value = stateText
-//        addLog("狀態回報: $type $stateText")
+        addLog("狀態回報: $type $stateText, mac: $address")
 
         if (status == StateCode.CONNECTION_OK) {
             val addr = address ?: otaManager?.connectedDevice?.address
+
+            if (addr != null) {
+                connectionManager.reset(addr)
+            }
 
             val info = otaManager?.deviceInfo
             if (info != null) {
@@ -162,7 +171,7 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
                     deviceAdapter.replaceAllItems(newItems)
                 }
             }
-        } else if (status == StateCode.CONNECTION_DISCONNECT || status == StateCode.CONNECTION_FAILED) {
+        } else if (status == StateCode.CONNECTION_DISCONNECT) {
             viewModelScope.launch {
                 val newItems = deviceAdapter.items.map {
                     it.copy(isConnected = false)
@@ -173,12 +182,28 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
             if (!isOTAing.value) {
                 deviceBankMode.value = UpdateMode.UNKNOW
             }
+        } else if (status == StateCode.CONNECTION_FAILED) {
+            val targetAddr = address ?: otaDvice?.address ?: otaManager?.connectedDevice?.address
+            if (targetAddr != null && connectionManager.incrementRetry(targetAddr)) {
+                val count = connectionManager.getOrCreateState(targetAddr).count
+                addLog("連線失敗，第 $count 次嘗試重新連線: $targetAddr")
+                viewModelScope.launch {
+                    delay(1000)
+                    connectDeviceOTA(targetAddr, isRetry = true)
+                }
+            } else if (targetAddr != null) {
+                val count = connectionManager.getOrCreateState(targetAddr).count
+                addLog("連線失敗 (已達最大重連次數: $count)")
+            } else {
+                addLog("連線失敗 (MAC 位址無效)")
+            }
         }
     }
 
     fun disconnectDevice() {
         val device = otaManager?.connectedDevice
         otaManager?.disconnectBluetoothDevice(device)
+        otaDvice = null
     }
 
     fun startOTA(context: Context) {
@@ -282,7 +307,7 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
         if (deviceBankMode.value == UpdateMode.UNKNOW || fileBankMode.value == UpdateMode.UNKNOW) {
             return false
         } else {
-            return (deviceBankMode.value == fileBankMode.value)
+            return true
         }
     }
 
@@ -299,7 +324,10 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
             addLog("已達到 15 秒獨立掃描時限，自動停止")
         }
     }
-    fun connectDeviceOTA(address: String) {
+    fun connectDeviceOTA(address: String, isRetry: Boolean = false) {
+        if (!isRetry) {
+            connectionManager.reset(address)
+        }
         // 若已有目標設備，則僅在 MAC 位址相符時連線；若尚無目標設備，則允許連線並建立目標
         if (otaDvice?.address == null || otaDvice?.address == address) {
             subscribeSingle<BluetoothEntity>(getDevice(address), { device ->
@@ -348,6 +376,7 @@ class OTAViewModel(private val repository: DeviceRepository) : BaseViewModel() {
     override fun onCleared() {
         super.onCleared()
         stopScanAction()
+        disconnectDevice()
         otaManager?.unregisterBluetoothCallback(otaBluetoothCallback)
         otaManager?.release()
     }
